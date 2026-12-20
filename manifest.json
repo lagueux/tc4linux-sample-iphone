@@ -1,0 +1,9 @@
+{
+  "id": "com.tc4linux.sample.iphone",
+  "displayName": "iPhone",
+  "version": "1.0.0",
+  "minHostVersion": "1.0.0",
+  "types": ["filesystem"],
+  "schemes": ["iphone"],
+  "executable": "iPhone"
+}

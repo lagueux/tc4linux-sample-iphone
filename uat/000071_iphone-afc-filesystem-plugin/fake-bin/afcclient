@@ -1,0 +1,68 @@
+#!/bin/sh
+# UAT 000071 hardware-free mock of the libimobiledevice tool (see ../README.txt).
+tool=${0##*/}
+log=${TC4_FAKE_LOG:-}
+if [ -n "$log" ] && [ -d "$log" ]; then
+  { printf '%s' "$tool"; for a in "$@"; do printf '\037%s' "$a"; done; printf '\n'; } >> "$log/calls.log"
+fi
+case " ${TC4_FAKE_HANG:-} " in *" $tool "*) exec /bin/sleep 30 ;; esac
+
+[ "$1" = "-u" ] && [ "$3" = "--" ] || { echo "fake afcclient: bad argv" >&2; exit 99; }
+case "$2" in
+  00008110-AAAA1111|00008120-BBBB2222) ;;
+  *) echo "No device found." >&2; exit 1 ;;
+esac
+shift 3
+cmd=$1; shift
+info() { printf '{"st_ifmt":"%s","st_size":%s,"st_mtime":1700000000000000000,"st_nlink":1}\n' "$1" "$2"; }
+ROW='-rw-r--r--    1 mobile mobile'
+case "$cmd" in
+  info)
+    [ "$#" -eq 1 ] || { echo "fake afcclient: bad info argv" >&2; exit 99; }
+    case "$1" in
+      /) info S_IFDIR 160 ;;
+      /Docs|/Crash|/Slow) info S_IFDIR 128 ;;
+      "/Docs/No device found.txt") info S_IFREG 25 ;;
+      "/Docs/[disconnected]") info S_IFREG 15 ;;
+      /Docs/notes.txt) info S_IFREG 6 ;;
+      /Docs/escape) info S_IFLNK 4 ;;
+      /Slow/big.bin) info S_IFREG 1000 ;;
+      *) printf "Error: Failed to get info for '%s': Object not found (8)\n" "$1" ;;
+    esac ;;
+  ls)
+    [ "$#" -eq 2 ] && [ "$1" = "-l" ] || { echo "fake afcclient: expected ls -l <path>" >&2; exit 99; }
+    case "$2" in
+      /) printf 'drwxr-xr-x    4 mobile mobile        128 14 Nov 2023 22:13:20 %s\n' Crash Docs Slow ;;
+      /Docs)
+        printf 'total 3\n'
+        printf '%s %10s 14 Nov 2023 22:13:20 %s\n' "$ROW" 25 "No device found.txt" "$ROW" 15 "[disconnected]" "$ROW" 6 notes.txt
+        printf 'lrwxr-xr-x    1 mobile mobile          4 14 Nov 2023 22:13:20 escape -> /etc\n' ;;
+      /Crash)
+        printf '%s %10s 14 Nov 2023 22:13:20 %s\n' "$ROW" 1 partial.txt
+        kill -9 $$ ;;
+      /Slow) printf '%s %10s 14 Nov 2023 22:13:20 %s\n' "$ROW" 1000 big.bin ;;
+      *) printf "Error: Failed to list '%s': Object not found (8)\n" "$2" ;;
+    esac ;;
+  get)
+    [ "$#" -eq 4 ] && [ "$1" = "-f" ] && [ "$2" = "--" ] || { echo "fake afcclient: bad get argv" >&2; exit 99; }
+    src=$3; dst=$4
+    if [ -n "$log" ] && [ -d "$log" ]; then
+      printf '%s\n' "$dst" > "$log/get-dest"
+      /bin/readlink /proc/$$/fd/0 > "$log/stdin-target"
+      # Inspect this shell's fd table from a nested shell so no redirection is applied in
+      # (and no saved-fd copy is added to) the process being inspected.
+      /bin/sh -c '/bin/ls -l "/proc/$1/fd" > "$2"' sh "$$" "$log/fds"
+    fi
+    case "$src" in
+      "/Docs/No device found.txt") printf 'payload: No device found\n' > "$dst" ;;
+      "/Docs/[disconnected]") printf '[disconnected]\n' > "$dst" ;;
+      /Docs/notes.txt) printf 'notes\n' > "$dst" ;;
+      /Slow/big.bin)
+        printf 'partial' > "$dst"
+        /bin/sleep 30 &
+        if [ -n "$log" ] && [ -d "$log" ]; then echo $! > "$log/grandchild.pid.tmp"; /bin/mv "$log/grandchild.pid.tmp" "$log/grandchild.pid"; fi
+        wait ;;
+      *) printf "Error: Failed to open '%s': Object not found (8)\n" "$src" ;;
+    esac ;;
+  *) echo "fake afcclient: unknown command $cmd" >&2; exit 99 ;;
+esac
