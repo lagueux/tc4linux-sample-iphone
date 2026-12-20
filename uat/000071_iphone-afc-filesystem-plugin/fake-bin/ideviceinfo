@@ -1,0 +1,14 @@
+#!/bin/sh
+# UAT 000071 hardware-free mock of the libimobiledevice tool (see ../README.txt).
+tool=${0##*/}
+log=${TC4_FAKE_LOG:-}
+if [ -n "$log" ] && [ -d "$log" ]; then
+  { printf '%s' "$tool"; for a in "$@"; do printf '\037%s' "$a"; done; printf '\n'; } >> "$log/calls.log"
+fi
+case " ${TC4_FAKE_HANG:-} " in *" $tool "*) exec /bin/sleep 30 ;; esac
+
+[ "$#" -eq 4 ] && [ "$1" = "-u" ] && [ "$3" = "-k" ] && [ "$4" = "DeviceName" ] || { echo "fake ideviceinfo: bad argv" >&2; exit 99; }
+case "$2" in
+  00008110-AAAA1111|00008120-BBBB2222) printf 'iPhone\n' ;;
+  *) echo "ERROR: Device $2 not found!" >&2; exit 1 ;;
+esac

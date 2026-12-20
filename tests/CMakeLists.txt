@@ -15,6 +15,10 @@ if(NOT Catch2_FOUND)
 endif()
 
 add_executable(iphone_plugin_tests
+  adversarial_device_tree_tests.cpp
+  adversarial_process_tests.cpp
+  adversarial_staging_tests.cpp
+  adversarial_wire_tests.cpp
   afc_listing_tests.cpp
   cli_afc_source_tests.cpp
   device_tree_tests.cpp
