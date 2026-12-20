@@ -265,4 +265,50 @@ TEST_CASE("IPhoneFileSystem long downloads report keep-alives and honor cancella
         CHECK(src->wasCancelled());
         CHECK(std::filesystem::is_empty(stagingRoot));
     }
+
+    SECTION("steadily progressing download succeeds past stall window while stalled download fails") {
+        // Steadily writes 10 bytes at 40ms intervals (~400ms total > 150ms stall window) -> PASS.
+        auto slowSrc = std::make_shared<FakeAFCSource>();
+        slowSrc->folders["iPhone/"] = {
+            DeviceItem{.name = "prores.mov", .isFolder = false, .size = 10}};
+        slowSrc->slowSteps = 10;
+        slowSrc->slowStepDelay = std::chrono::milliseconds{40};
+
+        IPhoneFileSystem progressingFs(slowSrc,
+                                       IPhoneFileSystemOptions{
+                                           .progressInterval = std::chrono::milliseconds{20},
+                                           .downloadStallTimeout = std::chrono::milliseconds{150},
+                                           .stagingRoot = stagingRoot,
+                                           .stagingSafetyMarginBytes = 0,
+                                       });
+        RecordingHostServices services(tc4::pluginsdk::hostsvc::singleReplyKeepAlive |
+                                       tc4::pluginsdk::hostsvc::requestCancellation);
+        auto stream = progressingFs.openRead("/iPhone/prores.mov", 0, services);
+        CHECK(drainStream(*stream, services, 16) == QByteArray(10, '*'));
+        stream->close();
+        CHECK(std::filesystem::is_empty(stagingRoot));
+
+        // Stalled download writes nothing past 150ms stall window -> FAIL + cancel + cleanup.
+        auto stalledSrc = std::make_shared<FakeAFCSource>();
+        stalledSrc->folders["iPhone/"] = {
+            DeviceItem{.name = "hung.mov", .isFolder = false, .size = 10}};
+        stalledSrc->stallWithoutWriting = true;
+
+        IPhoneFileSystem stalledFs(stalledSrc,
+                                   IPhoneFileSystemOptions{
+                                       .progressInterval = std::chrono::milliseconds{20},
+                                       .downloadStallTimeout = std::chrono::milliseconds{150},
+                                       .stagingRoot = stagingRoot,
+                                       .stagingSafetyMarginBytes = 0,
+                                   });
+        try {
+            static_cast<void>(stalledFs.openRead("/iPhone/hung.mov", 0, services));
+            FAIL("Expected stall failure");
+        } catch (const tc4::pluginsdk::PluginError &err) {
+            CHECK(err.kind() == tc4::pluginsdk::ErrorKind::Failed);
+            CHECK(err.detail().find("stalled") != std::string::npos);
+        }
+        CHECK(stalledSrc->wasCancelled());
+        CHECK(std::filesystem::is_empty(stagingRoot));
+    }
 }

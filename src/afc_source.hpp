@@ -17,6 +17,7 @@
 namespace tc4::sample::iphone {
 
 struct ProcessOptions {
+    // <= 0 ms disables the hard total cap (lifetime governed by inactivityTimeout and stop_token).
     std::chrono::milliseconds totalTimeout{std::chrono::seconds{60}};
     std::optional<std::chrono::milliseconds> inactivityTimeout = std::nullopt;
     std::size_t maxOutputBytes = std::size_t{16} << 20U;
@@ -72,8 +73,9 @@ struct CliAfcTimeouts {
     std::chrono::milliseconds statTotalBudget{std::chrono::seconds{20}};
     std::chrono::milliseconds afcInfo{std::chrono::seconds{10}};
     std::chrono::milliseconds listInactivity{std::chrono::seconds{15}};
-    std::chrono::milliseconds listTotal{std::chrono::seconds{60}};
-    std::chrono::milliseconds downloadTotal{std::chrono::seconds{600}};
+    std::chrono::milliseconds listTotal{std::chrono::seconds{150}};
+    // 0 ms = no hard total cap; IPhoneFileSystem's no-growth stall watchdog + stop_token govern downloads.
+    std::chrono::milliseconds downloadTotal{std::chrono::milliseconds{0}};
 };
 
 // Drives system-installed libimobiledevice CLI tools (`idevice_id`, `ideviceinfo`, `afcclient`)

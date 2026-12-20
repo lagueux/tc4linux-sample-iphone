@@ -115,7 +115,11 @@ void closeFd(int &fd) noexcept {
     }
 }
 
-bool drainPipe(int &fd, std::string &buffer, std::size_t capBytes, bool &gotBytes) {
+bool drainPipe(int &fd,
+               std::string &buffer,
+               std::size_t capBytes,
+               bool &gotBytes,
+               bool &truncated) {
     std::array<char, 8192> chunk{};
     for (;;) {
         const ssize_t n = ::read(fd, chunk.data(), chunk.size());
@@ -123,8 +127,14 @@ bool drainPipe(int &fd, std::string &buffer, std::size_t capBytes, bool &gotByte
             gotBytes = true;
             const auto count = static_cast<std::size_t>(n);
             if (buffer.size() < capBytes) {
-                const std::size_t take = std::min(count, capBytes - buffer.size());
+                const std::size_t remaining = capBytes - buffer.size();
+                const std::size_t take = std::min(count, remaining);
                 buffer.append(chunk.data(), take);
+                if (count > remaining) {
+                    truncated = true;
+                }
+            } else {
+                truncated = true;
             }
             continue;
         }
@@ -330,6 +340,7 @@ ProcessResult PosixProcessRunner::run(const std::string &executableName,
     setNonBlocking(errPipe[0]);
 
     const auto start = Clock::now();
+    const bool hasTotalTimeout = options.totalTimeout.count() > 0;
     const auto totalDeadline = start + options.totalTimeout;
     auto lastActivity = start;
 
@@ -347,18 +358,21 @@ ProcessResult PosixProcessRunner::run(const std::string &executableName,
                 break;
             }
             const auto now = Clock::now();
-            if (now >= totalDeadline) {
-                result.timedOut = true;
-                break;
+            std::optional<Clock::time_point> nextDeadline = std::nullopt;
+            if (hasTotalTimeout) {
+                if (now >= totalDeadline) {
+                    result.timedOut = true;
+                    break;
+                }
+                nextDeadline = totalDeadline;
             }
-            auto nextDeadline = totalDeadline;
             if (options.inactivityTimeout.has_value()) {
                 const auto inactivityDeadline = lastActivity + *options.inactivityTimeout;
                 if (now >= inactivityDeadline) {
                     result.timedOut = true;
                     break;
                 }
-                if (inactivityDeadline < nextDeadline) {
+                if (!nextDeadline.has_value() || inactivityDeadline < *nextDeadline) {
                     nextDeadline = inactivityDeadline;
                 }
             }
@@ -376,10 +390,12 @@ ProcessResult PosixProcessRunner::run(const std::string &executableName,
             const int wakeIdx = static_cast<int>(nfds);
             pfds[nfds++] = pollfd{.fd = wakeupFd, .events = POLLIN, .revents = 0};
 
-            const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                nextDeadline - now);
-            const int pollTimeout =
-                static_cast<int>(std::clamp<std::int64_t>(waitMs.count(), 1, 60'000));
+            int pollTimeout = 60'000;
+            if (nextDeadline.has_value()) {
+                const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    *nextDeadline - now);
+                pollTimeout = static_cast<int>(std::clamp<std::int64_t>(waitMs.count(), 1, 60'000));
+            }
             const int ready = ::poll(pfds.data(), nfds, pollTimeout);
             if (ready < 0) {
                 if (errno == EINTR) {
@@ -400,18 +416,26 @@ ProcessResult PosixProcessRunner::run(const std::string &executableName,
             }
 
             bool gotBytes = false;
+            bool stderrTruncated = false;
             if (outIdx >= 0 &&
                 (pfds[static_cast<std::size_t>(outIdx)].revents & (POLLIN | POLLHUP | POLLERR)) !=
                     0) {
-                static_cast<void>(
-                    drainPipe(outPipe[0], result.stdoutBytes, options.maxOutputBytes, gotBytes));
+                static_cast<void>(drainPipe(outPipe[0],
+                                            result.stdoutBytes,
+                                            options.maxOutputBytes,
+                                            gotBytes,
+                                            result.truncated));
             }
             if (errIdx >= 0 &&
                 (pfds[static_cast<std::size_t>(errIdx)].revents & (POLLIN | POLLHUP | POLLERR)) !=
                     0) {
-                static_cast<void>(
-                    drainPipe(errPipe[0], result.stderrBytes, options.maxOutputBytes, gotBytes));
+                static_cast<void>(drainPipe(errPipe[0],
+                                            result.stderrBytes,
+                                            options.maxOutputBytes,
+                                            gotBytes,
+                                            stderrTruncated));
             }
+            static_cast<void>(stderrTruncated);
             if (gotBytes) {
                 lastActivity = Clock::now();
             }
@@ -652,6 +676,11 @@ std::vector<DeviceItem> CliAFCSource::items(const std::string &deviceName,
                                     .inactivityTimeout = timeouts_.listInactivity},
                      stopToken);
     throwIfAfcError("afcclient", lsRes);
+    if (lsRes.truncated) {
+        throw tc4::pluginsdk::PluginError(
+            tc4::pluginsdk::ErrorKind::Failed,
+            "Directory listing exceeded the maximum output buffer size; refusing partial listing.");
+    }
 
     std::vector<DeviceItem> parsed;
     std::size_t pos = 0;

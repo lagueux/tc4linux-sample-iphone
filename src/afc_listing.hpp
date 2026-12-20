@@ -18,6 +18,7 @@ struct ProcessResult {
     bool timedOut = false;
     bool cancelled = false;
     bool toolNotFound = false;
+    bool truncated = false;
     std::string stdoutBytes = {};
     std::string stderrBytes = {};
 

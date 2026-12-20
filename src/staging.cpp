@@ -211,6 +211,13 @@ std::size_t sweepStaleStagingDirs(const std::filesystem::path &stagingRoot,
             continue;
         }
 
+        // First guard: acquire a non-blocking flock on the directory fd itself so a sibling
+        // StagingSession between `.lock` creation and `flock(lockFd_)` is never swept.
+        if (::flock(entryFd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(entryFd);
+            continue;
+        }
+
         bool canSweep = false;
         const int lockFd = ::openat(entryFd, kLockFileName, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
         if (lockFd >= 0) {
@@ -262,12 +269,16 @@ StagingSession::StagingSession(const std::filesystem::path &stagingRoot) {
     dirPath_ = std::filesystem::path(tmpl.data());
 
     dirFd_ = ::open(dirPath_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (dirFd_ < 0) {
+    if (dirFd_ < 0 || ::flock(dirFd_, LOCK_EX) != 0) {
         const int err = errno;
+        if (dirFd_ >= 0) {
+            ::close(dirFd_);
+            dirFd_ = -1;
+        }
         static_cast<void>(::rmdir(dirPath_.c_str()));
         throw tc4::pluginsdk::PluginError(
             tc4::pluginsdk::ErrorKind::Failed,
-            formatErrno("Failed to open staging directory", err));
+            formatErrno("Failed to open and lock staging directory", err));
     }
 
     lockFd_ = ::openat(dirFd_, kLockFileName, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);

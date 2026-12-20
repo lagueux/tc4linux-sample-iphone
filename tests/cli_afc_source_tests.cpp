@@ -128,6 +128,85 @@ TEST_CASE("CliAFCSource verifies exact argv, duplicate UDID routing, and O(1) in
     CHECK(sawExpectedGet);
 }
 
+TEST_CASE("CliAFCSource leaves download totalTimeout unbounded so large progressing transfers are governed by stall watchdog",
+          "[cli_afc_source][regression]") {
+    std::chrono::milliseconds observedDownloadTotalTimeout{-1};
+    auto runner = std::make_shared<FakeProcessRunner>(
+        [&](const std::string &exe,
+            const std::vector<std::string> &args,
+            const ProcessOptions &opts,
+            std::stop_token) -> ProcessResult {
+            if (exe == "idevice_id") {
+                return ProcessResult{.exitCode = 0, .stdoutBytes = "00008110-AAAA\n"};
+            }
+            if (exe == "ideviceinfo") {
+                return ProcessResult{.exitCode = 0, .stdoutBytes = "iPhone\n"};
+            }
+            if (exe == "afcclient" && args.size() >= 4 && args[3] == "get") {
+                observedDownloadTotalTimeout = opts.totalTimeout;
+                return ProcessResult{.exitCode = 0};
+            }
+            return ProcessResult{.exitCode = 0};
+        });
+
+    CliAFCSource source(runner);
+    source.download("iPhone", "DCIM/4k-video.mov", "/tmp/unused", {});
+    CHECK(observedDownloadTotalTimeout == std::chrono::milliseconds{0});
+
+    // Real PosixProcessRunner also honors totalTimeout == 0ms as unbounded (no premature kill).
+    PosixProcessRunner realRunner;
+    const auto res = realRunner.run(
+        "/bin/sleep", {"0.05"}, ProcessOptions{.totalTimeout = std::chrono::milliseconds{0}}, {});
+    CHECK(res.exitCode == 0);
+    CHECK_FALSE(res.timedOut);
+}
+
+TEST_CASE("CliAFCSource refuses truncated directory listings and PosixProcessRunner reports truncation",
+          "[cli_afc_source][posix_process_runner]") {
+    SECTION("CliAFCSource fails when ls -l stdout was truncated") {
+        auto runner = std::make_shared<FakeProcessRunner>(
+            [](const std::string &exe,
+               const std::vector<std::string> &args,
+               const ProcessOptions &opts,
+               std::stop_token) -> ProcessResult {
+                if (exe == "idevice_id") {
+                    return ProcessResult{.exitCode = 0, .stdoutBytes = "00008110-AAAA\n"};
+                }
+                if (exe == "ideviceinfo") {
+                    return ProcessResult{.exitCode = 0, .stdoutBytes = "iPhone\n"};
+                }
+                if (exe == "afcclient" && args.size() >= 4 && args[3] == "ls") {
+                    CHECK(opts.totalTimeout == std::chrono::seconds{150});
+                    CHECK(opts.inactivityTimeout == std::chrono::seconds{15});
+                    return ProcessResult{
+                        .exitCode = 0,
+                        .truncated = true,
+                        .stdoutBytes =
+                            "-rw-r--r--    1 mobile mobile         42 01 Jan 2024 00:00:00 A.jpg\n",
+                    };
+                }
+                return ProcessResult{.exitCode = 0};
+            });
+        CliAFCSource source(runner);
+        try {
+            static_cast<void>(source.items("iPhone", "", {}));
+            FAIL("Expected truncated listing failure");
+        } catch (const tc4::pluginsdk::PluginError &err) {
+            CHECK(err.kind() == tc4::pluginsdk::ErrorKind::Failed);
+            CHECK(err.detail().find("partial listing") != std::string::npos);
+        }
+    }
+
+    SECTION("PosixProcessRunner sets truncated=true when stdout exceeds maxOutputBytes") {
+        PosixProcessRunner realRunner;
+        const auto res = realRunner.run(
+            "/usr/bin/env", {}, ProcessOptions{.maxOutputBytes = 8}, {});
+        CHECK(res.exitCode == 0);
+        CHECK(res.truncated);
+        CHECK(res.stdoutBytes.size() == 8);
+    }
+}
+
 TEST_CASE("CliAFCSource rejects list() on a regular file and fails cleanly on mid-list disconnect",
           "[cli_afc_source]") {
     SECTION("regular file cannot be listed") {
